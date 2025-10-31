@@ -1,0 +1,195 @@
+# --------------------------------------------------------------
+# D2R Price Checker – with optional OpenCV OCR and price cache
+# --------------------------------------------------------------
+import os, time, json, threading
+import tkinter as tk
+from tkinter import scrolledtext, messagebox
+
+import pyautogui
+import pytesseract
+import requests
+
+# --------------------------------------------------------------
+# OPTIONAL – OpenCV for better OCR
+# --------------------------------------------------------------
+USE_OPENCV = True          # set False if you don’t want the extra processing step
+if USE_OPENCV:
+    import cv2
+    import numpy as np
+
+# --------------------------------------------------------------
+# TESSERACT SETTINGS – adjust only if you installed Tesseract in a non‑default place
+# --------------------------------------------------------------
+# If the installer didn’t add Tesseract to PATH, uncomment & edit the line below:
+# pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+
+# --------------------------------------------------------------
+# 1️⃣  Capture the tooltip (small rectangle anchored at the mouse cursor)
+# --------------------------------------------------------------
+def capture_tooltip():
+    try:
+        import win32gui
+        # bring the D2R window to the front (Windows only)
+        def enum_cb(hwnd, result):
+            if win32gui.IsWindowVisible(hwnd):
+                title = win32gui.GetWindowText(hwnd)
+                if "Diablo II: Resurrected" in title:
+                    result.append(hwnd)
+        found = []
+        win32gui.EnumWindows(enum_cb, found)
+        if found:
+            win32gui.SetForegroundWindow(found[0])
+            time.sleep(0.15)
+    except Exception:
+        pass  # non‑Windows or win32gui not installed – just continue
+
+    x, y = pyautogui.position()
+    w, h = 340, 200                # tooltip size – tweak if you use a different UI scale
+    return pyautogui.screenshot(region=(x, y, w, h))
+
+# --------------------------------------------------------------
+# 2️⃣  OCR – with optional OpenCV preprocessing
+# --------------------------------------------------------------
+def ocr_image(pil_img):
+    if USE_OPENCV:
+        # Convert Pillow → NumPy → OpenCV
+        cv_img = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+
+        # ① Convert to gray
+        gray = cv2.cvtColor(cv_img, cv2.COLOR_BGR2GRAY)
+
+        # ② Apply a mild bilateral filter (preserves edges)
+        filtered = cv2.bilateralFilter(gray, d=9, sigmaColor=75, sigmaSpace=75)
+
+        # ③ Adaptive threshold (helps with bright/dark backgrounds)
+        thresh = cv2.adaptiveThreshold(
+            filtered, 255,
+            cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2.THRESH_BINARY,
+            11, 2
+        )
+
+        # Convert back to a Pillow image for pytesseract
+        pil_processed = pyautogui.screenshot(image=Image.fromarray(thresh))
+        txt = pytesseract.image_to_string(pil_processed, lang="eng")
+    else:
+        # Simple/no‑pre‑process path
+        txt = pytesseract.image_to_string(pil_img, lang="eng")
+
+    # Clean up whitespace lines
+    lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+    return "\n".join(lines)
+
+# --------------------------------------------------------------
+# 3️⃣  Price API – with a 5‑minute in‑memory cache
+# --------------------------------------------------------------
+API_URL = "https://api.d2runewizard.com/api/v1/item"
+CACHE_TTL = 5 * 60               # seconds (5 minutes)
+price_cache = {}                 # dict: name -> (price_dict, timestamp)
+
+def query_price(item_name: str):
+    now = time.time()
+    # ①  Check cache first
+    if item_name in price_cache:
+        data, ts = price_cache[item_name]
+        if now - ts < CACHE_TTL:
+            return data    # cached & still fresh
+
+    # ②  Not cached or stale → call the API
+    try:
+        r = requests.get(API_URL, params={"name": item_name}, timeout=5)
+        r.raise_for_status()
+        data = r.json()
+        # API may return a list – find exact case‑insensitive match
+        if isinstance(data, list):
+            for entry in data:
+                if entry.get("name", "").lower() == item_name.lower():
+                    price_cache[item_name] = (entry, now)
+                    return entry
+            price_cache[item_name] = (None, now)   # cache negative result
+            return None
+        # single‑object response
+        price_cache[item_name] = (data, now)
+        return data
+    except Exception as e:
+        print("[price API] error:", e)
+        return None
+
+# --------------------------------------------------------------
+# 4️⃣  Tiny Tkinter UI
+# --------------------------------------------------------------
+def launch_ui():
+    root = tk.Tk()
+    root.title("D2R Item‑Price Checker")
+    root.geometry("470x420")
+    root.resizable(False, False)
+
+    # ----- Item name -------------------------------------------------
+    tk.Label(root, text="Item name:", font=("Segoe UI", 10, "bold")).pack(pady=(10, 0))
+    txt_name = scrolledtext.ScrolledText(root, height=2, width=55, font=("Consolas", 10))
+    txt_name.pack(pady=2)
+
+    # ----- Price ----------------------------------------------------
+    tk.Label(root, text="Current price (Chaos‑or‑equivalent):",
+             font=("Segoe UI", 10, "bold")).pack(pady=(10, 0))
+    txt_price = scrolledtext.ScrolledText(root, height=2, width=55, font=("Consolas", 10))
+    txt_price.pack(pady=2)
+
+    # ----- Raw OCR (debug) -----------------------------------------
+    tk.Label(root, text="OCR raw text (debug):", font=("Segoe UI", 9)).pack(pady=(10, 0))
+    txt_raw = scrolledtext.ScrolledText(root, height=12, width=55, font=("Consolas", 8))
+    txt_raw.pack(pady=2)
+
+    # ----- Info line ------------------------------------------------
+    info = tk.Label(root,
+                    text="Press Ctrl+Alt+P while hovering over an item.",
+                    font=("Segoe UI", 8), fg="gray")
+    info.pack(pady=8)
+
+    # ----- The worker that executes the lookup -----------------------
+    def run_lookup():
+        try:
+            img = capture_tooltip()
+            raw = ocr_image(img)
+            name = raw.splitlines()[0] if raw else ""
+            price = query_price(name)
+
+            # Update UI (must happen on the main thread)
+            txt_name.delete("1.0", tk.END)
+            txt_price.delete("1.0", tk.END)
+            txt_raw.delete("1.0", tk.END)
+
+            txt_name.insert(tk.END, name)
+            txt_raw.insert(tk.END, raw)
+
+            if price:
+                txt_price.insert(tk.END,
+                                 f"{price.get('price')} {price.get('currency')}")
+            else:
+                txt_price.insert(tk.END, "Not found / no data")
+        except Exception as exc:
+            messagebox.showerror("Error", str(exc))
+
+    def threaded():
+        threading.Thread(target=run_lookup, daemon=True).start()
+
+    # ----- Register global hot‑key (Ctrl+Alt+P) ----------------------
+    try:
+        import keyboard
+        keyboard.add_hotkey("ctrl+alt+p", threaded)
+    except Exception as exc:
+        messagebox.showwarning("Hot‑key", f"Failed to register hot‑key:\n{exc}")
+
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    launch_ui()
+pyautogui
+pillow
+pytesseract
+requests
+pyyaml
+keyboard
+opencv-python   # only if you kept USE_OPENCV = True
+pywin32          # Windows only, optional
